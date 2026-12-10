@@ -751,7 +751,7 @@ func build() action.Pair {
 				clilog.GetFlag(err)
 				if appendEmbedded {
 					embed = append(embed, priorKBR.EmbeddedItems...)
-				} else {
+				} else if len(embed) == 0 {
 					embed = priorKBR.EmbeddedItems
 				}
 			}
@@ -781,9 +781,12 @@ func build() action.Pair {
 			// carry over the parts of a rebuild/repack that do not have fields of their own
 			if priorKBR != nil {
 				kbr.Description = types.NewOptional(priorKBR.Description)
-				kbr.MinVersion = priorKBR.MinVersion
-				// stored KBRs use all zeroes for "no maximum"; the input expects it omitted instead
-				if priorKBR.MaxVersion.Enabled() {
+				// Validate refuses pre-6.0 bounds, so drop them (and let MinVersion default) instead.
+				// Stored KBRs use all zeroes for "no maximum"; the input expects it omitted instead.
+				if priorKBR.MinVersion.Major >= 6 {
+					kbr.MinVersion = priorKBR.MinVersion
+				}
+				if priorKBR.MaxVersion.Major >= 6 {
 					kbr.MaxVersion.Set(priorKBR.MaxVersion)
 				}
 				if priorKBR.Banner != "" {
@@ -792,6 +795,7 @@ func build() action.Pair {
 				if priorKBR.Cover != "" {
 					kbr.Cover.Set(priorKBR.Cover)
 				}
+				kbr.ScheduledScripts = priorKBR.ScheduledScripts
 				kbr.Dependencies = priorKBR.Dependencies
 				kbr.ConfigMacros = priorKBR.ConfigMacros
 				kbr.AutomationDeployRules = priorKBR.AutomationDeployRules
@@ -850,6 +854,16 @@ func build() action.Pair {
 					return 0, "", fmt.Errorf("failed to download local copy: %w", err)
 				}
 				defer dlresp.Body.Close()
+				// DownloadRequest does not turn bad statuses into errors
+				if dlresp.StatusCode != http.StatusOK {
+					clilog.Writer.Warn("failed to download local copy",
+						log.KV("stage", "issue dl request"),
+						log.KV("status", dlresp.Status),
+						log.KV("kit ID", resp.ID))
+					f.Close()
+					os.Remove(pth) // don't leave an empty file in place of the kit
+					return 0, "", fmt.Errorf("failed to download local copy: %v", dlresp.Status)
+				}
 				if _, err := io.Copy(f, dlresp.Body); err != nil {
 					clilog.Writer.Warn("failed to download local copy",
 						log.KVErr(err),
@@ -1094,56 +1108,43 @@ func remote() action.Pair {
 
 func download() action.Pair {
 	return scaffoldselect.NewSelectAction(
-		"download a kit to a local directory",
-		"Download a kit, remote or on the connected Gravwell system, into a local directory",
-		"kit ID",
-		func(addtlFlags *pflag.FlagSet) ([]multiselectlist.SelectableItem[string], error) {
-			lrLocal, err := client.Collect(types.QueryOptions{}, connection.Client.ListKits, -1)
+		"download a built kit",
+		"Download kits made by "+stylesheet.Path(true, "kits", "build")+
+			", by the build ID it printed or by selection. "+
+			"Each build can only be downloaded once; rebuild the kit to get another copy.",
+		"build ID",
+		func(_ *pflag.FlagSet) ([]multiselectlist.SelectableItem[string], error) {
+			kbrs, err := client.Collect(types.QueryOptions{OrderBy: "CreatedAt", OrderDirection: "DESC"},
+				connection.Client.ListKitBuildHistory, -1)
 			if err != nil {
-				clilog.Writer.Warn("failed to list local kits", log.KVErr(err))
+				return nil, err
 			}
-			lrRemote, err := connection.Client.ListRemoteKits(false, types.RemoteKitListQueryOptions{})
-			if err != nil {
-				clilog.Writer.Warn("failed to list remote kits", log.KVErr(err))
-			}
-			if len(lrLocal) < 1 && len(lrRemote.Results) < 1 {
-				return nil, errors.New("both local and remote kits failed to return any results")
-			}
-			items := make([]multiselectlist.SelectableItem[string], len(lrLocal)+len(lrRemote.Results))
-			for i, k := range lrLocal {
+			items := make([]multiselectlist.SelectableItem[string], len(kbrs))
+			for i, k := range kbrs {
 				items[i] = &listitem.Generic{
 					ID_:        k.ID,
 					Name:       k.Name,
-					SecondLine: "(local) " + k.Description,
-				}
-			}
-			for i, k := range lrRemote.Results {
-				items[i+len(lrLocal)] = &listitem.Generic{
-					ID_:        k.ID,
-					Name:       k.Name,
-					SecondLine: "(remote) " + k.Description,
+					SecondLine: fmt.Sprintf("%s v%d, built %s", k.KitID, k.KitVersion, k.CreatedAt.Format(time.DateTime)),
 				}
 			}
 			return items, nil
 		},
-		func(UUIDs []string, addtlFlags *pflag.FlagSet) (results []scaffold.Result, _ error) {
+		func(IDs []string, addtlFlags *pflag.FlagSet) (results []scaffold.Result, _ error) {
 			noClobber, err := addtlFlags.GetBool("no-clobber")
 			clilog.GetFlag(err)
-			// root ourselves
-			var root *os.Root
 			dir, err := addtlFlags.GetString(ft.DirName)
 			clilog.GetFlag(err)
 			if err := os.MkdirAll(dir, 0755); err != nil {
 				return nil, err
-			} else if root, err = os.OpenRoot(dir); err != nil {
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
 				return nil, err
 			}
-			results = make([]scaffold.Result, len(UUIDs))
-			for i, UUID := range UUIDs {
-				results[i], err = downloadKit(UUID, dir, root, noClobber)
-				if err != nil {
-					return nil, err
-				}
+			defer root.Close()
+			results = make([]scaffold.Result, len(IDs))
+			for i, ID := range IDs {
+				results[i] = downloadBuild(ID, dir, root, noClobber)
 			}
 			return results, nil
 		},
@@ -1152,52 +1153,54 @@ func download() action.Pair {
 			AddtlFlags: func() *pflag.FlagSet {
 				fs := &pflag.FlagSet{}
 				fs.String(ft.DirName, ".", ft.DirUsagePrefix+"place downloaded kits. Creates the directory if necessary.")
-				fs.Bool("no-clobber", false, "do not truncate files with matching names. Instead, return an error.")
+				fs.Bool("no-clobber", false, "Do not truncate files with matching names. Instead, return an error.")
 				return fs
 			},
 			Requirements: annotations.Requirements{
-				IPermissions: []types.Capability{types.KitRead},
+				// listing builds to select from requires KitBuild
+				IPermissions: []types.Capability{types.KitRead, types.KitBuild},
 				XPermissions: []types.Capability{types.KitRead},
 			}})
 }
 
-// helper function for download()
-func downloadKit(ID string, outputDir string, root *os.Root, noClobber bool) (res scaffold.Result, _ error) {
-	resp, err := connection.Client.KitDownloadRequest(ID)
-	if err != nil {
-		if phrases.IsNotFoundErr(err) {
-			res.Output = phrases.ErrUnknownIdentifier(ID, "kit ID").Error()
-		} else {
-			res.Output = err.Error()
-		}
-		return res, nil
-	} else if resp == nil { // this should never pop, but just to be safe...
-		clilog.Writer.Error("Something is horribly broken: KitDownloadRequest returned a nil error and a nil response!",
-			log.KV("kit ID", ID))
-		return scaffold.Result{}, clilog.ErrInternal{}
-	}
-	defer resp.Body.Close()
+// downloadBuild saves the built kit with the given build ID to <outputDir>/<ID>.kit.
+func downloadBuild(ID string, outputDir string, root *os.Root, noClobber bool) (res scaffold.Result) {
 	fileName := ID + ".kit"
-	filePath := path.Join(outputDir, fileName)
-	// if the file exists and noClobber was specified return an error for this ID
+	filePath := filepath.Join(outputDir, fileName)
+	// check before downloading, as the server deletes the build once it is downloaded
 	if _, err := root.Stat(fileName); !errors.Is(err, fs.ErrNotExist) && noClobber {
 		res.Output = filePath + " already exists and --no-clobber was specified"
-		return res, nil
+		return res
+	}
+	resp, err := connection.Client.KitDownloadRequest(ID)
+	if err != nil {
+		res.Output = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	// DownloadRequest does not turn bad statuses into errors
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		res.Output = "no build with ID " + ID + " is available to download (it may have already been downloaded)"
+		return res
+	default:
+		res.Output = "failed to download build " + ID + ": " + resp.Status
+		return res
 	}
 	f, err := root.Create(fileName)
 	if err != nil {
 		res.Output = err.Error()
-		return res, nil
+		return res
 	}
 	defer f.Close()
 	copied, err := io.Copy(f, resp.Body)
 	if err != nil {
-		clilog.Writer.Warn("failed to copy to kit data to file", log.KVErr(err))
 		res.Output = err.Error()
-		return res, nil
+		return res
 	}
 	return scaffold.Result{
-		Output:  fmt.Sprintf("downloaded kit %s to %s (%d bytes written)", ID, filePath, copied),
+		Output:  fmt.Sprintf("downloaded build %s to %s (%d bytes written)", ID, filePath, copied),
 		Success: true,
-	}, nil
+	}
 }
