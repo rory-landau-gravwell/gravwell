@@ -4,6 +4,7 @@ package kits_test
 
 import (
 	"encoding/csv"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,7 +121,7 @@ func TestBuildAndUpload(t *testing.T) {
 	t.Run("identify the kit build request", func(t *testing.T) {
 		var sbOut, sbErr strings.Builder
 		require.Zero(t,
-			tree.Execute(append(meta, "kits", "build-requests", "--csv", "--columns=KitID,Name,Readme,KitVersion,Macros,Resources,Extractors"),
+			tree.Execute(append(meta, "kits", "build-requests", "--csv", "--limit=0", "--columns=KitID,Name,Readme,KitVersion,Macros,Resources,Extractors"),
 				tree.ExecuteOptions{
 					Stdout: &sbOut,
 					Stderr: &sbErr,
@@ -133,15 +134,22 @@ func TestBuildAndUpload(t *testing.T) {
 		rows, err := rdr.ReadAll()
 		require.Nil(t, err)
 		// find our request
+		var found bool
 		for _, row := range rows {
 			if row[0] == kitID && row[1] == kitName && row[2] == kitReadme && row[3] == kitVersion {
 				t.Log("located build request: ", row)
-				// test that all assigned resources are there
-				assert.Equal(t, macroID, strings.Trim(row[4], "[]"))
-				assert.ElementsMatch(t, resourceIDs, strings.Split(strings.Trim(row[5], "[]"), " "))
-				assert.Equal(t, extractorID, strings.Trim(row[6], "[]"))
+				found = true
+				// test that all assigned resources are there; list cells hold slices as JSON arrays
+				var macros, resources, extractors []string
+				require.NoError(t, json.Unmarshal([]byte(row[4]), &macros))
+				require.NoError(t, json.Unmarshal([]byte(row[5]), &resources))
+				require.NoError(t, json.Unmarshal([]byte(row[6]), &extractors))
+				assert.Equal(t, []string{macroID}, macros)
+				assert.ElementsMatch(t, resourceIDs, resources)
+				assert.Equal(t, []string{extractorID}, extractors)
 			}
 		}
+		require.True(t, found, "build request for %s not found in:\n%s", kitID, sbOut.String())
 	})
 }
 
@@ -156,4 +164,30 @@ func createAsset(t *testing.T, meta, args []string) (ID string) {
 	require.NotEmpty(t, ID, "could not find ID in output: %s", sbOut.String())
 	t.Log(args, ": ID: ", ID)
 	return ID
+}
+
+func TestDownload(t *testing.T) {
+	meta := testsupport.MetaArgs(t, false, testsupport.WithDefaults())
+	macroID := createAsset(t, meta, []string{"macros", "create", "--name", randomdata.RandStringRunes(5), "--expansion=mymacro"})
+	t.Cleanup(func() { tree.Execute(append(meta, "macros", "delete", macroID), tree.ExecuteOptions{}) })
+	// build prints "(ID: <build ID>/KitID: ...)"
+	buildID, _, _ := strings.Cut(createAsset(t, meta, []string{"kits", "build",
+		"--name", "TestKit_" + randomdata.RandStringRunes(8),
+		"--kit-id", "test.kit.id." + randomdata.RandStringRunes(8),
+		"--macros", macroID,
+	}), "/")
+
+	dir := t.TempDir()
+	var sbOut, sbErr strings.Builder
+	require.Zero(t, tree.Execute(append(meta, "kits", "download", "--dir", dir, buildID),
+		tree.ExecuteOptions{Stdout: &sbOut, Stderr: &sbErr}), sbErr.String())
+	fi, err := os.Stat(filepath.Join(dir, buildID+".kit"))
+	require.NoError(t, err)
+	require.NotZero(t, fi.Size())
+
+	// the server only serves each build once
+	sbErr.Reset()
+	require.NotZero(t, tree.Execute(append(meta, "kits", "download", "--dir", dir, buildID),
+		tree.ExecuteOptions{Stdout: &sbOut, Stderr: &sbErr}))
+	require.Contains(t, sbErr.String(), "no build with ID")
 }
