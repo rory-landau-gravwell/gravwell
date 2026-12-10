@@ -157,3 +157,29 @@ func createAsset(t *testing.T, meta, args []string) (ID string) {
 	t.Log(args, ": ID: ", ID)
 	return ID
 }
+
+func TestDownload(t *testing.T) {
+	meta := testsupport.MetaArgs(t, false, testsupport.WithDefaults())
+	macroID := createAsset(t, meta, []string{"macros", "create", "--name", randomdata.RandStringRunes(5), "--expansion=mymacro"})
+	t.Cleanup(func() { tree.Execute(append(meta, "macros", "delete", macroID), tree.ExecuteOptions{}) })
+	// build prints "(ID: <build ID>/KitID: ...)"
+	buildID, _, _ := strings.Cut(createAsset(t, meta, []string{"kits", "build",
+		"--name", "TestKit_" + randomdata.RandStringRunes(8),
+		"--kit-id", "test.kit.id." + randomdata.RandStringRunes(8),
+		"--macros", macroID,
+	}), "/")
+
+	dir := t.TempDir()
+	var sbOut, sbErr strings.Builder
+	require.Zero(t, tree.Execute(append(meta, "kits", "download", "--dir", dir, buildID),
+		tree.ExecuteOptions{Stdout: &sbOut, Stderr: &sbErr}), sbErr.String())
+	fi, err := os.Stat(filepath.Join(dir, buildID+".kit"))
+	require.NoError(t, err)
+	require.NotZero(t, fi.Size())
+
+	// the server only serves each build once
+	sbErr.Reset()
+	require.NotZero(t, tree.Execute(append(meta, "kits", "download", "--dir", dir, buildID),
+		tree.ExecuteOptions{Stdout: &sbOut, Stderr: &sbErr}))
+	require.Contains(t, sbErr.String(), "no build with ID")
+}
